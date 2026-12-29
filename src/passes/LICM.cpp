@@ -1,6 +1,7 @@
 #include "LICM.hpp"
 
-#include <memory>
+#include "Constant.hpp"
+#include "GlobalVariable.hpp"
 #include <vector>
 
 #include "BasicBlock.hpp"
@@ -48,133 +49,162 @@ void LoopInvariantCodeMotion::traverse_loop(Loop* loop)
     }
 }
 
-// TODO: 收集并返回循环 store 过的变量（包括函数调用的间接写入）
-// 例如
-// %a = alloca ...
-// %b = getelementptr %a ...
-// store ... %b
-// 则你应该返回 %a 而非 %b
 std::unordered_set<Value*> LoopInvariantCodeMotion::collect_loop_store_vars(Loop* loop)
 {
-    // 可能用到
-    // FuncInfo::store_ptr, FuncInfo::get_stores
-    throw std::runtime_error("Lab4: 当前功能尚未实现");
+    std::unordered_set<Value*> written;
+    for (auto bb : loop->get_blocks()) {
+        for (auto inst : bb->get_instructions()) {
+            if (auto store = dynamic_cast<StoreInst*>(inst))
+                written.insert(FuncInfo::store_ptr(store));
+            if (auto call = dynamic_cast<CallInst*>(inst)) {
+                auto indirect = func_info_->get_stores(call);
+                written.insert(indirect.begin(), indirect.end());
+            }
+        }
+    }
+    return written;
 }
 
-// TODO: 收集并返回循环中的所有指令
 std::vector<Instruction*> LoopInvariantCodeMotion::collect_insts(Loop* loop)
 {
-    throw std::runtime_error("Lab4: 当前功能尚未实现");
+    std::vector<Instruction*> result;
+    for (auto bb : loop->get_blocks()) {
+        auto &list = bb->get_instructions();
+        result.insert(result.end(), list.begin(), list.end());
+    }
+    return result;
 }
 
-enum InstructionType: std::uint8_t
+namespace {
+// Array arguments can alias one another or a global array, but not a
+// distinct allocation in this stack frame.
+bool may_change(Value *base, const std::unordered_set<Value*> &writes)
 {
-    UNKNOWN, VARIANT, INVARIANT
-};
+    if (writes.count(base)) return true;
+    if (dynamic_cast<AllocaInst*>(base)) return false;
+    for (auto other : writes) {
+        if (dynamic_cast<AllocaInst*>(other)) continue;
+        if (dynamic_cast<Argument*>(base) || dynamic_cast<Argument*>(other))
+            return true;
+    }
+    return false;
+}
 
-/**
- * @brief 对单个循环执行不变式外提优化
- * @param loop 要优化的循环
- * 
- */
+bool safe_address(Value *ptr)
+{
+    if (dynamic_cast<GlobalVariable*>(ptr) || dynamic_cast<AllocaInst*>(ptr))
+        return true;
+    auto gep = dynamic_cast<GetElementPtrInst*>(ptr);
+    if (!gep || gep->get_num_operand() != 3) return false;
+    auto base = gep->get_operand(0);
+    auto zero = dynamic_cast<ConstantInt*>(gep->get_operand(1));
+    auto index = dynamic_cast<ConstantInt*>(gep->get_operand(2));
+    auto type = dynamic_cast<ArrayType*>(base->get_type()->get_pointer_element_type());
+    return type && zero && zero->get_value() == 0 && index && index->get_value() >= 0 &&
+           static_cast<unsigned>(index->get_value()) < type->get_num_of_elements() &&
+           safe_address(base);
+}
+
+// A loop may run zero times. Only speculate operations whose safety
+// does not depend on the branch that originally guarded them.
+bool safe_operation(Instruction *inst)
+{
+    if (inst->is_div()) {
+        auto divisor = dynamic_cast<ConstantInt*>(inst->get_operand(1));
+        return divisor && divisor->get_value() != 0 && divisor->get_value() != -1;
+    }
+    if (inst->is_fdiv()) {
+        auto divisor = dynamic_cast<ConstantFP*>(inst->get_operand(1));
+        return divisor && divisor->get_value() != 0;
+    }
+    if (inst->is_load()) return safe_address(inst->get_operand(0));
+    return inst->is_add() || inst->is_sub() || inst->is_mul() ||
+           inst->is_fadd() || inst->is_fsub() || inst->is_fmul() ||
+           inst->is_cmp() || inst->is_fcmp() || inst->is_gep() ||
+           inst->is_zext() || inst->is_si2fp() || inst->is_fp2si();
+}
+
+bool safe_call(CallInst *call, FuncInfo &info, const std::unordered_set<Value*> &writes)
+{
+    auto callee = call->get_operand(0)->as<Function>();
+    if (info.use_io(callee) || !info.get_stores(call).empty()) return false;
+    for (auto read : info.get_loads(call))
+        if (may_change(read, writes)) return false;
+
+    // Purity alone does not guarantee termination or absence of traps.
+    if (callee->get_basic_blocks().size() != 1) return false;
+    for (auto inst : callee->get_entry_block()->get_instructions())
+        if (!inst->is_ret() && !safe_operation(inst)) return false;
+    return true;
+}
+}
+
 void LoopInvariantCodeMotion::run_on_loop(Loop* loop)
 {
-    // 循环 store 过的变量
-    [[maybe_unused]] auto loop_stores_var = collect_loop_store_vars(loop);
-    // 循环中的所有指令
-    std::vector<Instruction*> instructions = collect_insts(loop);
-    int insts_count = static_cast<int>(instructions.size());
-    // Value* 在 map 内说明它是循环内的指令，InstructionType 指示它是循环变量（每次循环都会变）/ 循环不变量 还是 不知道
-    std::unordered_map<Value*, InstructionType> inst_type;
-    for (auto i : instructions) inst_type[i] = UNKNOWN;
-
-    // 只有发现新的不变量时才需要继续扫描。
-    bool changed;
-    // 是否存在 invariant
-    bool have_invariant = false;
-    do
-    {
-        changed = false;
-        for (int i = 0; i < insts_count; i++)
-        {
-            Instruction* inst = instructions[i];
-            InstructionType type = inst_type[inst];
-            if (type != UNKNOWN) continue;
-            // 可能有用的函数
-            // FuncInfo::load_ptr, FuncInfo::get_stores, FuncInfo::use_io
-
-            // TODO: 识别循环不变式指令
-            // - 将 store、ret、br、phi 和有副作用的 call 标记为 VARIANT
-            // - 如果 load 或 call 读取的变量可能在循环中被修改，标记为 VARIANT
-            // - 将可安全提前执行的算术、地址计算、访存和函数调用作为候选
-            // - 如果指令有 VARIANT 操作数，标记为 VARIANT
-            // - 如果指令所有操作数都是 INVARIANT (或者不在循环内)，标记为 INVARIANT, 设置 changed 和 have_invariant
-
-            // 外提前检查执行条件，避免提前执行可能出错的除法或访存。
-            // 保留涉及 IO、写内存等可观察副作用的调用。
-
-            throw std::runtime_error("Lab4: 当前功能尚未实现");
-        }
-    }
-    while (changed);
-
-    if (!have_invariant) return;
-
     auto header = loop->get_header();
-
-    std::vector<BasicBlock*> outside_preds;
-    const auto &blocks = loop->get_blocks();
-    const std::unordered_set<BasicBlock*> loop_blocks(blocks.begin(), blocks.end());
+    auto &blocks = loop->get_blocks();
+    std::unordered_set<BasicBlock*> inside(blocks.begin(), blocks.end());
+    std::vector<BasicBlock*> outside;
     for (auto pred : header->get_pre_basic_blocks())
-        if (loop_blocks.find(pred) == loop_blocks.end()) outside_preds.push_back(pred);
-    if (outside_preds.empty()) return;
+        if (!inside.count(pred)) outside.push_back(pred);
+    if (outside.empty()) return;
 
-    if (outside_preds.size() != 1 || outside_preds.front()->get_succ_basic_blocks().size() != 1)
-    {
-        // 插入 preheader
-        auto bb = BasicBlock::create(m_, "", loop->get_header()->get_parent());
-        loop->set_preheader(bb);
-
-        for (auto phi : loop->get_header()->get_instructions())
-        {
-            if (phi->is_alloca()) continue;
-            if (!phi->is_phi()) break;
-            // 可能有用的函数
-            // PhiInst::create_phi
-
-            // TODO: 分裂 phi 指令
-            throw std::runtime_error("Lab4: 当前功能尚未实现");
+    auto writes = collect_loop_store_vars(loop);
+    auto instructions = collect_insts(loop);
+    std::unordered_set<Value*> pending(instructions.begin(), instructions.end());
+    std::vector<Instruction*> ordered;
+    bool changed;
+    do {
+        changed = false;
+        for (auto inst : instructions) {
+            if (!pending.count(inst)) continue;
+            bool ready = true;
+            for (auto operand : inst->get_operands())
+                if (pending.count(operand)) {
+                    ready = false;
+                    break;
+                }
+            if (!ready) continue;
+            if (auto call = dynamic_cast<CallInst*>(inst)) {
+                if (!safe_call(call, *func_info_, writes)) continue;
+            } else {
+                if (!safe_operation(inst)) continue;
+                if (auto load = dynamic_cast<LoadInst*>(inst))
+                    if (may_change(FuncInfo::load_ptr(load), writes)) continue;
+            }
+            pending.erase(inst);
+            ordered.push_back(inst);
+            changed = true;
         }
+    } while (changed);
+    if (ordered.empty()) return;
 
-        // 可能有用的函数
-        // BranchInst::replace_all_bb_match
-
-        // TODO: 维护 bb, header, 与 header 前驱块的基本块关系
-        throw std::runtime_error("Lab4: 当前功能尚未实现");
-
-        BranchInst::create_br(header, bb);
-
-        // 若你想维护 LoopDetection 在 LICM 后保持正确
-        // auto loop2 = loop->get_parent();
-        // while (loop2 != nullptr)
-        // {
-        //      loop2->add_block(bb);
-        //     loop2 = loop2->get_parent();
-        // }
+    auto pre = outside.front();
+    if (outside.size() != 1 || pre->get_succ_basic_blocks().size() != 1) {
+        pre = BasicBlock::create(m_, "", header->get_parent());
+        for (auto inst : header->get_instructions()) {
+            auto phi = dynamic_cast<PhiInst*>(inst);
+            if (!phi) continue;
+            auto pairs = phi->get_phi_pairs();
+            phi->remove_all_operands();
+            auto merge = outside.size() > 1 ? PhiInst::create_phi(phi->get_type(), pre) : nullptr;
+            for (auto [value, pred] : pairs) {
+                if (inside.count(pred)) phi->add_phi_pair_operand(value, pred);
+                else if (merge) merge->add_phi_pair_operand(value, pred);
+                else phi->add_phi_pair_operand(value, pre);
+            }
+            if (merge) phi->add_phi_pair_operand(merge, pre);
+        }
+        for (auto pred : outside)
+            pred->get_terminator()->as<BranchInst>()->replace_all_bb_match(header, pre);
+        BranchInst::create_br(header, pre);
+        for (auto parent = loop->get_parent(); parent; parent = parent->get_parent())
+            parent->add_block(pre);
     }
-    else loop->set_preheader(outside_preds.front());
-
-    // insert preheader
-    auto preheader = loop->get_preheader();
-
-    auto terminator = preheader->get_instructions().back();
-    preheader->get_instructions().pop_back();
-
-    // 可以使用 Function::check_for_block_relation_error 检查基本块间的关系是否正确维护
-
-    // TODO: 外提循环不变指令
-    throw std::runtime_error("Lab4: 当前功能尚未实现");
-
-    preheader->add_instruction(terminator);
-
+    loop->set_preheader(pre);
+    for (auto inst : ordered) {
+        inst->get_parent()->remove_instr(inst);
+        inst->set_parent(pre);
+        pre->add_instr_before_terminator(inst);
+    }
 }
